@@ -1,0 +1,47 @@
+name: Проверка Docker
+on:
+  push:
+    branches: [check-docker]
+permissions:
+  contents: read
+jobs:
+  portal:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      PORTAL_PORT: 8080
+      ADMIN_USER: ci-admin
+      COMPOSE_PROJECT_NAME: portal-check
+    steps:
+      - uses: actions/checkout@v4
+      - name: Создать тестовый пароль
+        run: |
+          test_password=$(openssl rand -hex 16)
+          echo "::add-mask::$test_password"
+          echo "ADMIN_PASSWORD=$test_password" >> "$GITHUB_ENV"
+      - name: Сборка и запуск
+        run: |
+          docker compose up -d --build
+          curl --retry 30 --retry-all-errors --retry-delay 1 --max-time 10 -fsS http://localhost:8080/health | grep OK
+          curl -fsS http://localhost:8080/ | grep -q 'Байкальская конференция'
+          curl -fsS http://localhost:8080/static/style.css > /tmp/portal.css
+          test -s /tmp/portal.css
+      - name: Регистрация и экспорт
+        run: |
+          curl -fsS --data-urlencode 'full_name=Test One' --data-urlencode 'organization=Demo' --data-urlencode 'email=one@example.test' http://localhost:8080/register | grep -q 'assigned-seat">01'
+          curl -fsS --data-urlencode 'full_name=Test Two' --data-urlencode 'organization=Demo' --data-urlencode 'email=two@example.test' http://localhost:8080/register | grep -q 'assigned-seat">02'
+          curl -fsS --data-urlencode 'full_name=Test One' --data-urlencode 'organization=Demo' --data-urlencode 'email=one@example.test' http://localhost:8080/register | grep -q 'Ваше место: 1'
+          curl -fsS -c /tmp/portal-cookies --data-urlencode "username=$ADMIN_USER" --data-urlencode "password=$ADMIN_PASSWORD" http://localhost:8080/admin/login
+          curl -fsS -b /tmp/portal-cookies http://localhost:8080/admin/export.csv > /tmp/before.csv
+          grep -q '1,Test One,Demo,one@example.test' /tmp/before.csv
+          grep -q '2,Test Two,Demo,two@example.test' /tmp/before.csv
+      - name: Сохранение SQLite после пересоздания контейнера
+        run: |
+          docker compose down
+          docker compose up -d --no-build --pull never
+          curl --retry 30 --retry-all-errors --retry-delay 1 --max-time 10 -fsS http://localhost:8080/health | grep OK
+          curl -fsS -c /tmp/portal-cookies --data-urlencode "username=$ADMIN_USER" --data-urlencode "password=$ADMIN_PASSWORD" http://localhost:8080/admin/login
+          curl -fsS -b /tmp/portal-cookies http://localhost:8080/admin/export.csv > /tmp/after.csv
+          cmp /tmp/before.csv /tmp/after.csv
+      - if: failure()
+        run: docker compose logs
